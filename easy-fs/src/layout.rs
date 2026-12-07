@@ -102,6 +102,8 @@ pub struct DiskInode {
     pub indirect2: u32,
     /// inode type
     type_: DiskInodeType,
+    /// number of hard links pointing to this inode
+    nlink: u16,
 }
 
 impl DiskInode {
@@ -112,6 +114,7 @@ impl DiskInode {
         self.indirect1 = 0;
         self.indirect2 = 0;
         self.type_ = type_;
+        self.nlink = 1;
     }
     /// inode is directory?
     pub fn is_dir(&self) -> bool {
@@ -401,6 +404,15 @@ impl DiskInode {
             start = end_current_block;
         }
         write_size
+    }
+    /// Get the hard link count of this inode
+    pub fn get_nlink(&self) -> u32 {
+        self.nlink as u32
+    }
+    /// Increase or decrease the hard link count of this inode
+    pub fn modify_nlink(&mut self, step: i32) {
+        assert!(self.nlink as i32 + step >= 0);
+        self.nlink = (self.nlink as i32 + step) as u16;
     }
 }
 

@@ -293,6 +293,94 @@ impl MemorySet {
             false
         }
     }
+    /// Map an anonymous area at [start, start+len). Returns false on invalid
+    /// arguments, on overlap with an existing mapping, or on frame exhaustion.
+    pub fn mmap(&mut self, start: usize, len: usize, port: usize) -> bool {
+        // only PROT_READ/WRITE/EXEC (1/2/4) are allowed, at least one is required,
+        // and start must be page-aligned
+        if (port & !0x7) != 0 || (port & 0x7) == 0 || start % PAGE_SIZE != 0 {
+            return false;
+        }
+        if len == 0 {
+            return true;
+        }
+        let start_va = VirtAddr::from(start);
+        let end_va = VirtAddr::from(start + len);
+        let start_vpn = start_va.floor();
+        let end_vpn = end_va.ceil();
+        // reject if any page in the range is already mapped
+        for vpn in VPNRange::new(start_vpn, end_vpn).into_iter() {
+            if let Some(pte) = self.page_table.translate(vpn) {
+                if pte.is_valid() {
+                    return false;
+                }
+            }
+        }
+        // allocate all frames first so that a failure leaves no partial mapping
+        let mut frames = Vec::new();
+        for _ in 0..(end_vpn.0 - start_vpn.0) {
+            match frame_alloc() {
+                Some(frame) => frames.push(frame),
+                None => return false,
+            }
+        }
+        let mut perm = MapPermission::U;
+        if port & 0x1 != 0 {
+            perm |= MapPermission::R;
+        }
+        if port & 0x2 != 0 {
+            perm |= MapPermission::W;
+        }
+        if port & 0x4 != 0 {
+            perm |= MapPermission::X;
+        }
+        let pte_flags = PTEFlags::from_bits(perm.bits).unwrap();
+        let mut area = MapArea::new(start_va, end_va, MapType::Framed, perm);
+        for (vpn, frame) in VPNRange::new(start_vpn, end_vpn)
+            .into_iter()
+            .zip(frames.into_iter())
+        {
+            let ppn = frame.ppn;
+            area.data_frames.insert(vpn, frame);
+            self.page_table.map(vpn, ppn, pte_flags);
+        }
+        self.areas.push(area);
+        unsafe {
+            asm!("sfence.vma");
+        }
+        true
+    }
+    /// Unmap [start, start+len) and free the corresponding frames.
+    /// Returns false if any page in the range is not mapped.
+    pub fn munmap(&mut self, start: usize, len: usize) -> bool {
+        if start % PAGE_SIZE != 0 {
+            return false;
+        }
+        if len == 0 {
+            return true;
+        }
+        let start_vpn = VirtAddr::from(start).floor();
+        let end_vpn = VirtAddr::from(start + len).ceil();
+        let vpns: Vec<VirtPageNum> = VPNRange::new(start_vpn, end_vpn).into_iter().collect();
+        for vpn in vpns.iter() {
+            match self.page_table.translate(*vpn) {
+                Some(pte) if pte.is_valid() => {}
+                _ => return false,
+            }
+        }
+        for vpn in vpns.iter() {
+            self.page_table.unmap(*vpn);
+        }
+        for area in self.areas.iter_mut() {
+            for vpn in vpns.iter() {
+                area.data_frames.remove(vpn);
+            }
+        }
+        unsafe {
+            asm!("sfence.vma");
+        }
+        true
+    }
 }
 
 pub struct MapArea {

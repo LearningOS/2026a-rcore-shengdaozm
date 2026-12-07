@@ -179,6 +179,30 @@ pub fn translated_byte_buffer(token: usize, ptr: *const u8, len: usize) -> Vec<&
     v
 }
 
+/// Copy a value into user space at `dst`, handling the case where it spans two pages.
+/// Returns Err if any page of the destination range is not a valid, writable user page.
+pub unsafe fn copy_to_user<T: Copy>(token: usize, dst: usize, src: &T) -> Result<(), ()> {
+    let page_table = PageTable::from_token(token);
+    let len = core::mem::size_of::<T>();
+    let src_bytes = core::slice::from_raw_parts(src as *const T as *const u8, len);
+    let mut cur_va = dst;
+    let mut copied = 0;
+    while copied < len {
+        let va = VirtAddr::from(cur_va);
+        let pte = page_table.translate(va.floor()).ok_or(())?;
+        if !pte.is_valid() || !pte.writable() || pte.flags() & PTEFlags::U == PTEFlags::empty() {
+            return Err(());
+        }
+        let offset = va.page_offset();
+        let dst_bytes = &mut pte.ppn().get_bytes_array()[offset..];
+        let n = (len - copied).min(dst_bytes.len());
+        dst_bytes[..n].copy_from_slice(&src_bytes[copied..copied + n]);
+        copied += n;
+        cur_va += n;
+    }
+    Ok(())
+}
+
 /// Create String in kernel address space from u8 Array(end with 0) in other address space
 pub fn translated_str(token: usize, ptr: *const u8) -> String {
     let page_table = PageTable::from_token(token);

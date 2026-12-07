@@ -5,6 +5,7 @@ use super::{kstack_alloc, KernelStack, ProcessControlBlock, TaskContext};
 use crate::trap::TrapContext;
 use crate::{mm::PhysPageNum, sync::UPSafeCell};
 use alloc::sync::{Arc, Weak};
+use alloc::vec::Vec;
 use core::cell::RefMut;
 
 /// Task control block structure
@@ -28,6 +29,19 @@ impl TaskControlBlock {
         let inner = process.inner_exclusive_access();
         inner.memory_set.token()
     }
+    /// Get the current stride of this task
+    pub fn get_stride(&self) -> usize {
+        self.inner_exclusive_access().stride
+    }
+    /// Advance the stride by BIG_STRIDE / priority before running
+    pub fn update_stride(&self) {
+        let mut inner = self.inner_exclusive_access();
+        inner.stride += (crate::config::BIG_STRIDE / inner.priority as u64) as usize;
+    }
+    /// Set the priority of this task (minimum 2)
+    pub fn set_priority(&self, priority: usize) {
+        self.inner_exclusive_access().priority = priority;
+    }
 }
 
 pub struct TaskControlBlockInner {
@@ -41,6 +55,18 @@ pub struct TaskControlBlockInner {
     pub task_status: TaskStatus,
     /// It is set when active exit or execution error occurs
     pub exit_code: Option<i32>,
+    /// stride scheduling state
+    pub stride: usize,
+    /// priority (larger means more CPU time)
+    pub priority: usize,
+    /// mutex id this task is waiting for (usize::MAX means none)
+    pub mutex_need: usize,
+    /// mutex ids currently held by this task
+    pub mutex_allocation: Vec<usize>,
+    /// semaphore id this task is waiting for (usize::MAX means none)
+    pub sem_need: usize,
+    /// (semaphore id, count) pairs currently held by this task
+    pub sem_allocation: Vec<(usize, usize)>,
 }
 
 impl TaskControlBlockInner {
@@ -75,6 +101,12 @@ impl TaskControlBlock {
                     task_cx: TaskContext::goto_trap_return(kstack_top),
                     task_status: TaskStatus::Ready,
                     exit_code: None,
+                    stride: 0,
+                    priority: 16,
+                    mutex_need: usize::MAX,
+                    mutex_allocation: Vec::new(),
+                    sem_need: usize::MAX,
+                    sem_allocation: Vec::new(),
                 })
             },
         }
