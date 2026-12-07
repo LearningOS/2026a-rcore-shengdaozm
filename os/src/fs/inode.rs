@@ -56,6 +56,7 @@ impl OSInode {
 }
 
 lazy_static! {
+    /// The root inode of the filesystem, shared by all file operations
     pub static ref ROOT_INODE: Arc<Inode> = {
         let efs = EasyFileSystem::open(BLOCK_DEVICE.clone());
         Arc::new(EasyFileSystem::root_inode(&efs))
@@ -155,5 +156,33 @@ impl File for OSInode {
             total_write_size += write_size;
         }
         total_write_size
+    }
+    /*
+    pub struct Stat {
+    /// 文件所在磁盘驱动器号，该实验中写死为 0 即可
+    pub dev: u64,
+    /// inode 文件所在 inode 编号
+    pub ino: u64,
+    /// 文件类型
+    pub mode: StatMode,
+    /// 硬链接数量，初始为1
+    pub nlink: u32,
+    /// 无需考虑，为了兼容性设计
+    pad: [u64; 7],
+    }*/
+    fn stat(&self) -> super::Stat {
+        let inner = self.inner.exclusive_access();
+        let inode = inner.inode.clone();
+        super::Stat {
+            dev: 0,
+            ino: inode.get_inode_id() as u64,
+            mode: if inode.get_file_type_is_file() {
+                super::StatMode::FILE
+            } else {
+                super::StatMode::DIR
+            },
+            nlink: inode.get_nlink(),
+            pad: [0; 7],
+        }
     }
 }

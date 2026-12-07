@@ -11,6 +11,7 @@ pub struct Bitmap {
 }
 
 /// Decompose bits into (block_pos, bits64_pos, inner_pos)
+///  某个bit位置(第几个磁盘块，第几个u64，u64中的第几个bit)
 fn decomposition(mut bit: usize) -> (usize, usize, usize) {
     let block_pos = bit / BLOCK_BITS;
     bit %= BLOCK_BITS;
@@ -53,6 +54,7 @@ impl Bitmap {
         }
         None
     }
+
     /// Deallocate a block
     pub fn dealloc(&self, block_device: &Arc<dyn BlockDevice>, bit: usize) {
         let (block_pos, bits64_pos, inner_pos) = decomposition(bit);

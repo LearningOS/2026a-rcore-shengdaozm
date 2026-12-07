@@ -289,6 +289,139 @@ impl MemorySet {
         self.areas.clear();
     }
 
+    /// mmap 将[start,start+len)映射分配新的物理页
+    pub fn mmap(&mut self, start: usize, len: usize, port: usize) -> bool {
+        // prot其余位必须为0，RWX至少有一位是1，start必须按页4kb对齐
+        if (port & !0x7) != 0 || (port & 0x7) == 0 || start % PAGE_SIZE != 0 {
+            return false;
+        }
+        if len == 0 {
+            return true;
+        }
+        let start_va = VirtAddr::from(start);
+        let end_va = VirtAddr::from(start + len);
+        let start_vpn = start_va.floor();
+        let end_vpn = end_va.ceil();
+        // 区间不能存在已经被映射的页
+        for vpn in VPNRange::new(start_vpn, end_vpn) {
+            if let Some(pte) = self.page_table.translate(vpn) {
+                if pte.is_valid() {
+                    return false;
+                }
+            }
+        }
+        // 映射分配新的物理页
+        let mut frames: Vec<FrameTracker> = Vec::new();
+        for _ in 0..(end_vpn.0 - start_vpn.0) {
+            match frame_alloc() {
+                Some(f) => frames.push(f),
+                None => return false,
+            }
+        }
+        // 权限分配
+        let mut perm = MapPermission::U;
+        if (port & 0x1) != 0 {
+            perm |= MapPermission::R;
+        }
+        if (port & 0x2) != 0 {
+            perm |= MapPermission::W;
+        }
+        if (port & 0x4) != 0 {
+            perm |= MapPermission::X;
+        }
+        let pte_flags = PTEFlags::from_bits(perm.bits).unwrap();
+        let mut area = MapArea::new(start_va, end_va, MapType::Framed, perm);
+        let vpns: Vec<VirtPageNum> = VPNRange::new(start_vpn, end_vpn).into_iter().collect();
+        for (vpn, frame) in vpns.into_iter().zip(frames.into_iter()) {
+            let ppn = frame.ppn;
+            area.data_frames.insert(vpn, frame);
+            self.page_table.map(vpn, ppn, pte_flags);
+        }
+        self.areas.push(area);
+        unsafe {
+            asm!("sfence.vma");
+        }
+        true
+    }
+
+    /// munmap ：取消[start,start+len)的映射并释放物理页
+    pub fn munmap(&mut self, start: usize, len: usize) -> bool {
+        if start % PAGE_SIZE != 0 {
+            return false;
+        }
+        if len == 0 {
+            return true;
+        }
+        let start_va = VirtAddr::from(start);
+        let end_va = VirtAddr::from(start + len);
+        let start_vpn = start_va.floor();
+        let end_vpn = end_va.ceil();
+        // 区间内必须全部映射
+        for vpn in VPNRange::new(start_vpn, end_vpn) {
+            match self.page_table.translate(vpn) {
+                Some(pte) => {
+                    if !pte.is_valid() {
+                        return false;
+                    }
+                }
+                None => return false,
+            }
+        }
+        // 解除区间内所有页表映射
+        for vpn in VPNRange::new(start_vpn, end_vpn) {
+            self.page_table.unmap(vpn);
+        }
+        // 同步收缩/拆分受影响的 MapArea，使 vpn_range 始终与实际映射一致。
+        // 否则 fork（from_existed_user）遍历 vpn_range 时会对已解除映射的 vpn
+        // 调用 translate(vpn).unwrap() 而 panic。
+        let mut areas: Vec<MapArea> = Vec::new();
+        for mut area in self.areas.drain(..) {
+            let a = area.vpn_range.get_start();
+            let b = area.vpn_range.get_end();
+            // 计算 [a,b) 去掉 [start_vpn,end_vpn) 后剩余的 0~2 个连续子区间
+            let mut remain: [(VirtPageNum, VirtPageNum); 2] = [(a, b), (a, b)];
+            let pieces: &[(VirtPageNum, VirtPageNum)];
+            if end_vpn <= a || start_vpn >= b {
+                // 不相交，整块保留
+                remain[0] = (a, b);
+                pieces = &remain[..1];
+            } else {
+                let mut n = 0;
+                if a < start_vpn {
+                    remain[n] = (a, start_vpn);
+                    n += 1;
+                }
+                if end_vpn < b {
+                    remain[n] = (end_vpn, b);
+                    n += 1;
+                }
+                pieces = &remain[..n];
+            }
+            for &(ps, pe) in pieces {
+                let mut kept = MapArea {
+                    vpn_range: VPNRange::new(ps, pe),
+                    data_frames: BTreeMap::new(),
+                    map_type: area.map_type,
+                    map_perm: area.map_perm,
+                };
+                // 把保留区间的物理页帧转移到新 area：帧和页表中已有的映射与数据都保持有效；
+                // 被解除映射区间的帧随旧 area 一起 drop，从而被释放。
+                for vpn in VPNRange::new(ps, pe) {
+                    if let Some(frame) = area.data_frames.remove(&vpn) {
+                        kept.data_frames.insert(vpn, frame);
+                    }
+                }
+                areas.push(kept);
+            }
+            // 旧 area 在此处被 drop
+        }
+        self.areas = areas;
+        unsafe {
+            asm!("sfence.vma");
+        }
+        true
+    }
+
     /// shrink the area to new_end
     #[allow(unused)]
     pub fn shrink_to(&mut self, start: VirtAddr, new_end: VirtAddr) -> bool {

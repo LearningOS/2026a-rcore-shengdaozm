@@ -5,7 +5,7 @@ use lazy_static::*;
 use spin::Mutex;
 /// Cached block inside memory
 pub struct BlockCache {
-    /// cached block data
+    /// cached block data，一个cache快512字节
     cache: [u8; BLOCK_SZ],
     /// underlying block id
     block_id: usize,
@@ -32,6 +32,7 @@ impl BlockCache {
         &self.cache[offset] as *const _ as usize
     }
 
+    // 获得offset处T的引用
     pub fn get_ref<T>(&self, offset: usize) -> &T
     where
         T: Sized,
@@ -42,6 +43,7 @@ impl BlockCache {
         unsafe { &*(addr as *const T) }
     }
 
+    // 获得offset处T的可变引用
     pub fn get_mut<T>(&mut self, offset: usize) -> &mut T
     where
         T: Sized,
@@ -57,10 +59,12 @@ impl BlockCache {
         f(self.get_ref(offset))
     }
 
+    // 修改offset处的T，并返回一个V
     pub fn modify<T, V>(&mut self, offset: usize, f: impl FnOnce(&mut T) -> V) -> V {
         f(self.get_mut(offset))
     }
 
+    // 写回硬盘
     pub fn sync(&mut self) {
         if self.modified {
             self.modified = false;
@@ -69,11 +73,13 @@ impl BlockCache {
     }
 }
 
+// drop函数，只需要将内存块直接写回即可
 impl Drop for BlockCache {
     fn drop(&mut self) {
         self.sync()
     }
 }
+
 /// Use a block cache of 16 blocks
 const BLOCK_CACHE_SIZE: usize = 16;
 

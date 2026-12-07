@@ -8,10 +8,11 @@ use alloc::vec::Vec;
 use spin::{Mutex, MutexGuard};
 /// Virtual filesystem layer over easy-fs
 pub struct Inode {
-    block_id: usize,
+    block_id: usize, // 实际的物理块号
     block_offset: usize,
     fs: Arc<Mutex<EasyFileSystem>>,
     block_device: Arc<dyn BlockDevice>,
+    inode_id: u32, // inode的逻辑id
 }
 
 impl Inode {
@@ -21,12 +22,14 @@ impl Inode {
         block_offset: usize,
         fs: Arc<Mutex<EasyFileSystem>>,
         block_device: Arc<dyn BlockDevice>,
+        ino: u32
     ) -> Self {
         Self {
             block_id: block_id as usize,
             block_offset,
             fs,
             block_device,
+            inode_id: ino,
         }
     }
     /// Call a function over a disk inode to read it
@@ -69,6 +72,7 @@ impl Inode {
                     block_offset,
                     self.fs.clone(),
                     self.block_device.clone(),
+                    inode_id,
                 ))
             })
         })
@@ -135,6 +139,7 @@ impl Inode {
             block_offset,
             self.fs.clone(),
             self.block_device.clone(),
+            new_inode_id,
         )))
         // release efs lock automatically by compiler
     }
@@ -182,5 +187,112 @@ impl Inode {
             }
         });
         block_cache_sync_all();
+    }
+    /// get inode id of this inode
+    pub fn get_inode_id(&self) -> u32 {
+        self.inode_id
+    }
+    /// get inode file style is file
+    pub fn get_file_type_is_file(&self) -> bool {
+        self.read_disk_inode(|disk_inode| disk_inode.is_file())
+    }
+    /// get inode file style is dir
+    pub fn get_file_type_is_dir(&self) -> bool {
+        self.read_disk_inode(|disk_inode| disk_inode.is_dir())
+    }
+    /// get inode nlink size
+    pub fn get_nlink(&self) -> u32 {
+        self.read_disk_inode(|disk_inode| disk_inode.get_nlink()) as u32
+    }
+    /// increase or decrease the hard link count of this inode
+    pub fn modify_nlink(&self, step: i32) {
+        self.modify_disk_inode(|disk_inode| disk_inode.modify_nlink(step));
+    }
+    /// Add a hard link in this directory: append a dirent pointing to `inode_id`
+    /// and increase the target inode's link count.
+    pub fn link(&self, name: &str, inode_id: u32) -> Option<()> {
+        let mut fs = self.fs.lock();
+        // reject if the name is already used
+        let op = |root_inode: &DiskInode| {
+            assert!(root_inode.is_dir());
+            self.find_inode_id(name, root_inode)
+        };
+        if self.read_disk_inode(op).is_some() {
+            return None;
+        }
+        // append a new dirent to the directory
+        self.modify_disk_inode(|root_inode| {
+            let file_count = (root_inode.size as usize) / DIRENT_SZ;
+            let new_size = (file_count + 1) * DIRENT_SZ;
+            self.increase_size(new_size as u32, root_inode, &mut fs);
+            let dirent = DirEntry::new(name, inode_id);
+            root_inode.write_at(
+                file_count * DIRENT_SZ,
+                dirent.as_bytes(),
+                &self.block_device,
+            );
+        });
+        // the inode now has one more name pointing to it
+        let (block_id, block_offset) = fs.get_disk_inode_pos(inode_id);
+        let target = Self::new(
+            block_id,
+            block_offset,
+            self.fs.clone(),
+            self.block_device.clone(),
+            inode_id,
+        );
+        target.modify_nlink(1);
+        block_cache_sync_all();
+        Some(())
+    }
+    /// Remove the dirent named `name` from this directory and decrease the
+    /// target inode's link count. Returns the inode id the name pointed to.
+    pub fn unlink(&self, name: &str) -> Option<u32> {
+        let fs = self.fs.lock();
+        let inode_id = {
+            let op = |root_inode: &DiskInode| {
+                assert!(root_inode.is_dir());
+                self.find_inode_id(name, root_inode)
+            };
+            self.read_disk_inode(op)?
+        };
+        // find and remove the dirent by name, shifting later entries left
+        self.modify_disk_inode(|root_inode| {
+            let file_count = (root_inode.size as usize) / DIRENT_SZ;
+            for i in 0..file_count {
+                let mut dirent = DirEntry::empty();
+                assert_eq!(
+                    root_inode.read_at(i * DIRENT_SZ, dirent.as_bytes_mut(), &self.block_device),
+                    DIRENT_SZ,
+                );
+                if dirent.name() == name {
+                    for j in i..file_count - 1 {
+                        let mut next = DirEntry::empty();
+                        assert_eq!(
+                            root_inode.read_at(
+                                (j + 1) * DIRENT_SZ,
+                                next.as_bytes_mut(),
+                                &self.block_device,
+                            ),
+                            DIRENT_SZ,
+                        );
+                        root_inode.write_at(j * DIRENT_SZ, next.as_bytes(), &self.block_device);
+                    }
+                    root_inode.size -= DIRENT_SZ as u32;
+                    break;
+                }
+            }
+        });
+        let (block_id, block_offset) = fs.get_disk_inode_pos(inode_id);
+        let target = Self::new(
+            block_id,
+            block_offset,
+            self.fs.clone(),
+            self.block_device.clone(),
+            inode_id,
+        );
+        target.modify_nlink(-1);
+        block_cache_sync_all();
+        Some(inode_id)
     }
 }

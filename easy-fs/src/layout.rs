@@ -77,7 +77,7 @@ pub enum DiskInodeType {
 /// A indirect block
 type IndirectBlock = [u32; BLOCK_SZ / 4];
 /// A data block
-type DataBlock = [u8; BLOCK_SZ];
+type DataBlock = [u8; BLOCK_SZ]; // 一个磁盘块512字节
 /// A disk inode
 #[repr(C)]
 pub struct DiskInode {
@@ -86,7 +86,9 @@ pub struct DiskInode {
     pub indirect1: u32,
     pub indirect2: u32,
     type_: DiskInodeType,
+    nlink: u16, // 还有三字节的pad，拿两字节塞nlink，保证布局的情况下，能过测试
 }
+// 4 + 28*4=112 + 4 + 4 + 1 + 2 + 1（内存对齐，同cpp） =128
 
 impl DiskInode {
     /// Initialize a disk inode, as well as all direct inodes under it
@@ -97,6 +99,7 @@ impl DiskInode {
         self.indirect1 = 0;
         self.indirect2 = 0;
         self.type_ = type_;
+        self.nlink = 1;
     }
     /// Whether this inode is a directory
     pub fn is_dir(&self) -> bool {
@@ -387,6 +390,15 @@ impl DiskInode {
         }
         write_size
     }
+    /// get nlink
+    pub fn get_nlink(&self) -> u32 {
+        self.nlink as u32
+    }
+    /// modify nlink
+    pub fn modify_nlink(&mut self, step: i32) {
+        assert!(self.nlink as i32 + step >= 0);
+        self.nlink = (self.nlink as i32 + step) as u16;
+    }
 }
 /// A directory entry
 #[repr(C)]
@@ -394,6 +406,10 @@ pub struct DirEntry {
     name: [u8; NAME_LENGTH_LIMIT + 1],
     inode_id: u32,
 }
+
+// 28+ 4 = 32 
+// 512/32 = 16个目录项
+
 /// Size of a directory entry
 pub const DIRENT_SZ: usize = 32;
 
